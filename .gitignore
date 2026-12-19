@@ -1,0 +1,19 @@
+# vì không có gạch ở đầu do đó chỉ loại trừ thư mục nằm thư mục gốc và thư mục con cấp 1
+#1 sao đối với file nghĩa là ở mọi cấp độ
+#2 sao đối với thư mục có nghĩa là loại trừ thư mục ở bất kỳ đâu
+
+# BỎ QUA CÁC FILE ĐƯỢC TẠO SAU KHI BUILD
+dist/
+target/
+node_modules/
+
+.claude/settings.local.json
+.claude/*.local.json
+
+# FILE CHỨA KHÓA API, CHỈ GIỮ Ở MÁY
+
+# File test thu cong (clip, log, ket qua), chi giu o may
+TEST/
+
+# Repo mau tai ve de tham khao
+REPO/

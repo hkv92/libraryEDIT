@@ -1,0 +1,225 @@
+@import "tailwindcss";
+
+/* Neumorphism (Soft UI) — học theo giao diện của app ai-edit-video */
+@theme {
+  --color-cream: #e0e5ec;
+  --color-white: #e7ecf3;
+  --color-lemon: #e6dcc8;
+  --color-pink: #e8d3df;
+  --color-sky: #cfdcf0;
+  --color-mint: #c6e3de;
+  --color-ink: #2d3748;
+  --font-sans: "Be Vietnam Pro", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", Consolas, ui-monospace, monospace;
+}
+
+:root {
+  --neu-bg: #e0e5ec;
+  --neu-dark: #a3b1c6;
+  --neu-light: #ffffff;
+  --rim: rgba(255, 255, 255, 0.55);
+  --a-sel: rgba(245, 158, 11, 0.26);
+  --a-mint: rgba(16, 185, 129, 0.16);
+}
+
+html { font-size: 14px; }
+body {
+  margin: 0;
+  background: var(--neu-bg);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  font-weight: 500;
+  overflow: hidden;
+}
+#root { height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
+.app-body { flex: 1; min-height: 0; }
+
+/* Thanh tiêu đề tuỳ biến (thay cho thanh tiêu đề mặc định của hệ điều hành) */
+.titlebar {
+  height: 38px;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 6px 0 14px;
+  background: var(--neu-bg);
+  border-bottom: 1px solid var(--rim);
+  user-select: none;
+}
+.titlebar-brand { display: flex; align-items: center; gap: 8px; font-weight: 800; font-size: 0.92rem; pointer-events: none; }
+.titlebar-dot { width: 10px; height: 10px; border-radius: 50%; background: linear-gradient(135deg, #f43f5e, #f59e0b); display: inline-block; }
+.titlebar-actions { display: flex; align-items: center; gap: 6px; }
+/* Nút tròn nổi — học theo style nút cửa sổ của app apikey */
+.neu-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.55);
+  background: var(--neu-bg);
+  color: #4a5568;
+  box-shadow: 3px 3px 6px var(--neu-dark), -3px -3px 6px var(--neu-light);
+  cursor: pointer;
+  transition: box-shadow 0.15s, color 0.15s;
+}
+.neu-icon:hover { color: var(--color-ink); }
+.neu-icon:active { box-shadow: inset 2px 2px 4px var(--neu-dark), inset -2px -2px 4px var(--neu-light); }
+.neu-icon.is-on { box-shadow: inset 2px 2px 4px var(--neu-dark), inset -2px -2px 4px var(--neu-light); color: #1d4ed8; }
+.neu-icon.is-close:hover { color: #dc2626; }
+
+/* Tab theo thư mục con */
+.tabbar { display: flex; gap: 8px; flex-wrap: wrap; padding: 2px; }
+.tab-btn { font-size: 0.85rem; }
+.tab-count { opacity: 0.6; font-weight: 600; margin-left: 4px; }
+
+.section-title { font-size: 0.85rem; font-weight: 800; color: #4a5568; margin: 0 0 8px 2px; }
+
+.video-grid { grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); display: grid; }
+.audio-grid { grid-template-columns: repeat(auto-fill, minmax(100px, 120px)); justify-content: start; display: grid; }
+
+.video-card { padding: 8px; }
+.video-thumb-box { position: relative; border-radius: 10px; overflow: hidden; background: #000; aspect-ratio: 16 / 9; }.video-thumb { width: 100%; height: 100%; object-fit: cover; display: block; }
+.video-play-badge {
+  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  font-size: 1.7rem; color: #fff; background: rgba(0, 0, 0, 0.18); pointer-events: none;
+}
+
+.empty-state { display: flex; align-items: center; justify-content: center; height: 100%; text-align: center; color: #718096; padding: 40px 20px; }
+
+.modal-overlay {
+  position: fixed; inset: 0; background: rgba(45, 55, 72, 0.4); backdrop-filter: blur(3px);
+  display: flex; align-items: center; justify-content: center; z-index: 50;
+}
+.modal-box { width: 460px; max-width: 92vw; padding: 20px; }
+.edit-audio-box { width: 480px; }
+.edit-wave-canvas {
+  width: 100%;
+  height: 80px;
+  border-radius: 10px;
+  background: #d7dce3;
+  box-shadow: inset 2px 2px 4px var(--neu-dark), inset -2px -2px 4px var(--neu-light);
+  margin-bottom: 10px;
+  display: block;
+}
+.edit-row { margin-bottom: 10px; }
+.edit-range { width: 100%; margin-top: 4px; accent-color: #3b82f6; }
+
+.neu-panel {
+  background: var(--neu-bg);
+  border-radius: 20px;
+  box-shadow: 6px 6px 13px var(--neu-dark), -6px -6px 13px var(--neu-light);
+  border: 1px solid var(--rim);
+}
+.neu-in {
+  background: var(--neu-bg);
+  border-radius: 14px;
+  box-shadow: inset 3px 3px 6px var(--neu-dark), inset -3px -3px 6px var(--neu-light);
+}
+.context-menu {
+  position: fixed;
+  z-index: 60;
+  background: var(--neu-bg);
+  border: 1px solid var(--rim);
+  border-radius: 12px;
+  box-shadow: 6px 6px 13px var(--neu-dark), -6px -6px 13px var(--neu-light);
+  padding: 6px;
+  min-width: 170px;
+}
+.context-menu-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  border-radius: 8px;
+  padding: 0.5rem 0.7rem;
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s;
+}
+.context-menu-item:hover { background: rgba(160, 174, 192, 0.3); }
+.nb-btn {
+  background: var(--neu-bg);
+  border: 1px solid var(--rim);
+  border-radius: 999px;
+  box-shadow: 4px 4px 9px var(--neu-dark), -4px -4px 9px var(--neu-light);
+  font-weight: 700;
+  padding: 0.5rem 1.1rem;
+  cursor: pointer;
+  transition: background 0.15s, box-shadow 0.15s, transform 0.15s;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.nb-btn:hover { transform: translateY(-1px); box-shadow: 5px 5px 11px var(--neu-dark), -5px -5px 11px var(--neu-light); }
+.nb-btn:active { transform: none; box-shadow: inset 3px 3px 6px var(--neu-dark), inset -3px -3px 6px var(--neu-light); }
+.nb-input {
+  width: 100%;
+  background: var(--neu-bg);
+  border: 1px solid transparent;
+  border-radius: 12px;
+  padding: 0.5rem 0.8rem;
+  font-weight: 500;
+  outline: none;
+  box-shadow: inset 3px 3px 6px var(--neu-dark), inset -3px -3px 6px var(--neu-light);
+}
+.nb-input:focus { box-shadow: inset 3px 3px 6px var(--neu-dark), inset -3px -3px 6px var(--neu-light), 0 0 0 2px rgba(59, 130, 246, 0.35); }
+/* dropdown sắp xếp: không ép rộng 100% như ô input, chỉ vừa đủ nội dung */
+.nb-select { width: auto; min-width: 150px; flex: 0 0 auto; }
+
+.neu-card {
+  background: var(--neu-bg);
+  border: 1px solid var(--rim);
+  border-radius: 16px;
+  box-shadow: 5px 5px 10px var(--neu-dark), -5px -5px 10px var(--neu-light);
+  padding: 10px;
+  cursor: pointer;
+  user-select: none;
+  transition: transform 0.15s, box-shadow 0.15s;
+  position: relative;
+}
+.neu-card:hover { transform: translateY(-2px); }
+.neu-card.playing {
+  background: linear-gradient(145deg, var(--a-sel), rgba(245, 158, 11, 0.06)), var(--neu-bg);
+  box-shadow: inset 3px 3px 6px var(--neu-dark), inset -3px -3px 6px var(--neu-light), inset 0 0 0 1.5px rgba(245, 158, 11, 0.5);
+}
+.playdot { width: 9px; height: 9px; border-radius: 50%; background: #a0aec0; display: inline-block; }
+.neu-card.playing .playdot { background: #10b981; box-shadow: 0 0 6px #10b981; }
+
+.fname { font-size: 0.82rem; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-bottom: 6px; }
+.fname-edit {
+  display: block;
+  width: 100%;
+  font-size: 0.82rem;
+  font-weight: 700;
+  font-family: inherit;
+  color: inherit;
+  margin-bottom: 6px;
+  padding: 0 0 2px 0;
+  border: none;
+  border-bottom: 1px solid rgba(59, 130, 246, 0.6);
+  background: transparent;
+  outline: none;
+}
+.wavebox { border-radius: 8px; background: #d7dce3; box-shadow: inset 2px 2px 4px var(--neu-dark), inset -2px -2px 4px var(--neu-light); overflow: hidden; position: relative; }
+canvas { width: 100%; height: 46px; display: block; }
+.meta { display: flex; justify-content: space-between; align-items: center; font-size: 0.72rem; color: #718096; margin-top: 6px; font-family: var(--font-mono); }
+
+/* Thẻ được đánh dấu yêu thích: viền hồng */
+.neu-card.is-fav {
+  box-shadow: 5px 5px 10px var(--neu-dark), -5px -5px 10px var(--neu-light), inset 0 0 0 1.5px #ec4899;
+}
+
+/* Thẻ audio: ô vuông thay vì chữ nhật ngang, waveform giãn lấp đầy phần còn lại */
+.audio-grid .neu-card { aspect-ratio: 1 / 1; display: flex; flex-direction: column; }
+.audio-grid .wavebox { flex: 1; min-height: 0; }
+.audio-grid canvas { width: 100%; height: 100%; }
+
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb { background: #b8c2d2; border-radius: 99px; border: 2px solid var(--neu-bg); }
+::-webkit-scrollbar-track { background: transparent; }
