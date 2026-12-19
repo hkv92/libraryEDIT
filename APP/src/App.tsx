@@ -141,6 +141,8 @@ export default function App() {
   const videoRefs = useRef<Map<string, HTMLVideoElement>>(new Map());
   const durCache = useRef<Record<string, number>>({});
   const audioCtxRef = useRef<AudioContext | null>(null);
+  // lưu lại dữ liệu sóng đã giải mã theo path, để chuyển tab qua lại không cần giải mã lại từ đầu
+  const waveCache = useRef<Record<string, { min: number; max: number }[]>>({});
   const dragged = useRef(false);
 
   useEffect(() => {
@@ -342,6 +344,7 @@ export default function App() {
   // sau khi sửa/khôi phục xong: nạp lại thời lượng + waveform, phá cache url để nghe đúng bản mới
   const refreshItem = (path: string) => {
     delete durCache.current[path];
+    delete waveCache.current[path];
     const freshUrl = `${convertFileSrc(path)}?v=${Date.now()}`;
     setTabs((all) => all.map((t) => ({
       ...t,
@@ -395,9 +398,10 @@ export default function App() {
     window.addEventListener("mouseup", stop);
   };
 
-  // waveform: vẽ khi card lọt vào khung nhìn, chỉ 1 lần mỗi file
+  // waveform: vẽ khi card lọt vào khung nhìn. Canvas bị tạo mới mỗi lần đổi tab (DOM cũ mất),
+  // nên luôn phải quan sát lại — không dựa vào cờ waveDone để bỏ qua, chỉ dùng cache dữ liệu đã giải mã.
   const observeWave = (el: HTMLDivElement | null, it: Item) => {
-    if (!el || it.waveDone) return;
+    if (!el) return;
     const io = new IntersectionObserver((entries) => {
       entries.forEach((entry) => {
         if (entry.isIntersecting) {
@@ -409,7 +413,29 @@ export default function App() {
     io.observe(el);
   };
 
+  const paintWave = (ctx: CanvasRenderingContext2D, peaks: { min: number; max: number }[]) => {
+    const buckets = peaks.length;
+    ctx.clearRect(0, 0, 300, 46);
+    ctx.fillStyle = "#3b82f6";
+    peaks.forEach((p, i) => {
+      const y1 = (1 - (p.max + 1) / 2) * 46;
+      const y2 = (1 - (p.min + 1) / 2) * 46;
+      ctx.fillRect(i * (300 / buckets), y1, Math.max(1, 300 / buckets - 1), Math.max(1, y2 - y1));
+    });
+  };
+
   const drawWave = async (it: Item) => {
+    const canvas = document.getElementById(`wave-${it.path}`) as HTMLCanvasElement | null;
+    if (!canvas) return;
+    canvas.width = 300; canvas.height = 46;
+    const ctx = canvas.getContext("2d")!;
+
+    const cached = waveCache.current[it.path];
+    if (cached) {
+      paintWave(ctx, cached);
+      return;
+    }
+
     markWaveDone(it.path);
     try {
       if (!audioCtxRef.current) audioCtxRef.current = new AudioContext();
@@ -417,14 +443,9 @@ export default function App() {
       const buf = await resp.arrayBuffer();
       const audioBuf = await audioCtxRef.current.decodeAudioData(buf);
       const data = audioBuf.getChannelData(0);
-      const canvas = document.getElementById(`wave-${it.path}`) as HTMLCanvasElement | null;
-      if (!canvas) return;
-      canvas.width = 300; canvas.height = 46;
-      const ctx = canvas.getContext("2d")!;
       const buckets = 140;
       const step = Math.floor(data.length / buckets) || 1;
-      ctx.clearRect(0, 0, 300, 46);
-      ctx.fillStyle = "#3b82f6";
+      const peaks: { min: number; max: number }[] = [];
       for (let i = 0; i < buckets; i++) {
         let min = 1, max = -1;
         const start = i * step;
@@ -433,10 +454,10 @@ export default function App() {
           if (v < min) min = v;
           if (v > max) max = v;
         }
-        const y1 = (1 - (max + 1) / 2) * 46;
-        const y2 = (1 - (min + 1) / 2) * 46;
-        ctx.fillRect(i * (300 / buckets), y1, Math.max(1, 300 / buckets - 1), Math.max(1, y2 - y1));
+        peaks.push({ min, max });
       }
+      waveCache.current[it.path] = peaks;
+      paintWave(ctx, peaks);
     } catch {
       // codec không decode được -> để trống, không chặn phát nhạc
     }
@@ -509,7 +530,6 @@ export default function App() {
               )}
               {audios.length > 0 && (
                 <section>
-                  <h3 className="section-title">🎧 Audio · {audios.length}</h3>
                   <div className="grid gap-3 audio-grid">
                     {audios.map((it) => (
                       <MediaCard
