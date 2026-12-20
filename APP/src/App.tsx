@@ -134,6 +134,10 @@ export default function App() {
   const [favorites, setFavorites] = useState<Record<string, boolean>>({});
   const [sortFavorites, setSortFavorites] = useState<Record<string, boolean>>({});
   const [editAudioItem, setEditAudioItem] = useState<Item | null>(null);
+  const [addingTab, setAddingTab] = useState(false);
+  const [newTabName, setNewTabName] = useState("");
+  const [dropHoverTab, setDropHoverTab] = useState<number | null>(null);
+  const [dragPreviewItem, setDragPreviewItem] = useState<Item | null>(null);
 
   const favoriteTimers = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
 
@@ -144,6 +148,7 @@ export default function App() {
   // lưu lại dữ liệu sóng đã giải mã theo path, để chuyển tab qua lại không cần giải mã lại từ đầu
   const waveCache = useRef<Record<string, { min: number; max: number }[]>>({});
   const dragged = useRef(false);
+  const dragPreviewRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const saved = localStorage.getItem(STORAGE_KEY);
@@ -193,6 +198,66 @@ export default function App() {
     localStorage.setItem(STORAGE_KEY, dir);
     scanRoot(dir);
     setSettingsOpen(false);
+  };
+
+  // nút "+" trong thanh tab: tạo thư mục con mới ngay trong thư mục gốc rồi quét lại để tab mới xuất hiện
+  const createTab = async () => {
+    const name = newTabName.trim();
+    setAddingTab(false);
+    setNewTabName("");
+    if (!name || !rootDir) return;
+    try {
+      await invoke("create_subfolder", { root: rootDir, name });
+      scanRoot(rootDir);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  // kéo thẻ file thả vào 1 tab: di chuyển file thật trên ổ đĩa sang đúng thư mục của tab đó
+  const moveItemToTab = async (it: Item, targetIndex: number) => {
+    const target = tabs[targetIndex];
+    if (!target || target.path === cur?.path) return;
+    try {
+      const newPath = await invoke<string>("move_to_folder", { path: it.path, targetDir: target.path });
+      if (newPath === it.path) return;
+      if (durCache.current[it.path] != null) {
+        durCache.current[newPath] = durCache.current[it.path];
+        delete durCache.current[it.path];
+      }
+      if (waveCache.current[it.path]) {
+        waveCache.current[newPath] = waveCache.current[it.path];
+        delete waveCache.current[it.path];
+      }
+      if (displayNames[it.path] !== undefined) {
+        const nextNames = { ...displayNames };
+        nextNames[newPath] = nextNames[it.path];
+        delete nextNames[it.path];
+        persistDisplayNames(nextNames);
+      }
+      if (favorites[it.path]) {
+        const nextFav = { ...favorites };
+        nextFav[newPath] = true;
+        delete nextFav[it.path];
+        setFavorites(nextFav);
+        localStorage.setItem(FAVORITES_KEY, JSON.stringify(nextFav));
+        setSortFavorites((s) => {
+          if (!s[it.path]) return s;
+          const copy = { ...s };
+          copy[newPath] = true;
+          delete copy[it.path];
+          return copy;
+        });
+      }
+      const movedItem: Item = { ...it, path: newPath, url: convertFileSrc(newPath) };
+      setTabs((all) => all.map((t, i) => (
+        i === targetIndex
+          ? { ...t, items: [...t.items, movedItem] }
+          : { ...t, items: t.items.filter((x) => x.path !== it.path) }
+      )));
+    } catch (err) {
+      setError(String(err));
+    }
   };
 
   const cur = tabs[activeTab];
@@ -341,7 +406,24 @@ export default function App() {
     setEditAudioItem(it);
   };
 
-  // sau khi sửa/khôi phục xong: nạp lại thời lượng + waveform, phá cache url để nghe đúng bản mới
+  // xoá file gốc trên ổ đĩa (đưa vào Thùng rác, khôi phục được) rồi gỡ khỏi danh sách đang hiển thị
+  const deleteOriginal = async (it: Item) => {
+    setContextMenu(null);
+    if (playingPath === it.path) {
+      // tự app đang mở để xem trước cũng giữ file -> dừng trước để không tự khoá file của chính mình
+      stopCurrent();
+      setPlayingPath(null);
+    }
+    try {
+      await invoke("delete_to_recycle_bin", { path: it.path });
+      setTabs((all) => all.map((t) => ({ ...t, items: t.items.filter((x) => x.path !== it.path) })));
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
+  // sau khi sửa/khôi phục xong: nạp lại thời lượng + waveform, phá cache url để nghe đúng bản mới.
+  // Nếu đúng file đang mở trong popup chỉnh sửa, cập nhật luôn popup đó (không đóng popup sau khi lưu).
   const refreshItem = (path: string) => {
     delete durCache.current[path];
     delete waveCache.current[path];
@@ -350,6 +432,7 @@ export default function App() {
       ...t,
       items: t.items.map((x) => (x.path === path ? { ...x, url: freshUrl, duration: null, waveDone: false } : x)),
     })));
+    setEditAudioItem((prev) => (prev && prev.path === path ? { ...prev, url: freshUrl, duration: null, waveDone: false } : prev));
     const a = new Audio();
     a.preload = "metadata";
     a.src = freshUrl;
@@ -359,6 +442,7 @@ export default function App() {
         ...t,
         items: t.items.map((x) => (x.path === path ? { ...x, duration: a.duration } : x)),
       })));
+      setEditAudioItem((prev) => (prev && prev.path === path ? { ...prev, duration: a.duration } : prev));
     });
   };
 
@@ -380,22 +464,59 @@ export default function App() {
     else videoRefs.current.delete(path);
   };
 
-  // kéo thẻ ra ngoài (vào CapCut): chuột di quá vài pixel mới tính là kéo thật sự
+  // kéo thẻ file: nếu rê chuột đang ở trên 1 tab thì thả ra sẽ di chuyển file sang thư mục của tab đó;
+  // chỉ khởi động kéo ra ngoài app (vào CapCut) khi con trỏ thực sự rời khỏi cửa sổ app — nếu khởi
+  // động ngay sau vài pixel như trước, nó khoá chế độ "kéo ra ngoài" trước khi con trỏ kịp tới thanh
+  // tab (vốn xa hơn 6px), khiến thả vào tab không còn tác dụng.
   const startMouseDrag = (e: React.MouseEvent, it: Item) => {
     dragged.current = false;
     if (e.button !== 0) return;
     const x0 = e.clientX, y0 = e.clientY;
-    const stop = () => { window.removeEventListener("mousemove", move); window.removeEventListener("mouseup", stop); };
+    let osDragStarted = false;
+    let previewShown = false;
+    let hoverIdx: number | null = null;
+
+    const findTabIndex = (x: number, y: number): number | null => {
+      const el = document.elementFromPoint(x, y)?.closest("[data-tab-index]") as HTMLElement | null;
+      if (!el) return null;
+      const idx = Number(el.dataset.tabIndex);
+      return Number.isNaN(idx) ? null : idx;
+    };
+    const stop = () => { window.removeEventListener("mousemove", move); window.removeEventListener("mouseup", up); };
     const move = (m: MouseEvent) => {
-      if (Math.hypot(m.clientX - x0, m.clientY - y0) < 6) return;
-      stop();
+      if (osDragStarted) return;
+      const movedEnough = Math.hypot(m.clientX - x0, m.clientY - y0) >= 4;
+      // hiện thumbnail nhỏ bám theo chuột khi đang kéo trong app, để biết đang cầm file nào
+      if (movedEnough) {
+        if (!previewShown) { previewShown = true; setDragPreviewItem(it); }
+        const el = dragPreviewRef.current;
+        if (el) { el.style.left = `${m.clientX + 14}px`; el.style.top = `${m.clientY + 14}px`; }
+      }
+      const overTab = findTabIndex(m.clientX, m.clientY);
+      hoverIdx = overTab;
+      setDropHoverTab(overTab);
+      if (overTab != null) {
+        dragged.current = true;
+        return;
+      }
+      if (movedEnough) dragged.current = true;
+      const outsideWindow = m.clientX < 0 || m.clientY < 0 || m.clientX > window.innerWidth || m.clientY > window.innerHeight;
+      if (!outsideWindow) return;
+      osDragStarted = true;
       dragged.current = true;
+      setDragPreviewItem(null);
       invoke<{ path: string; icon: string }>("media_drag", { path: it.path })
         .then((r) => startDrag({ item: [r.path], icon: r.icon, mode: "copy" }))
         .catch((err) => setError(String(err)));
     };
+    const up = () => {
+      stop();
+      setDropHoverTab(null);
+      setDragPreviewItem(null);
+      if (hoverIdx != null) moveItemToTab(it, hoverIdx);
+    };
     window.addEventListener("mousemove", move);
-    window.addEventListener("mouseup", stop);
+    window.addEventListener("mouseup", up);
   };
 
   // waveform: vẽ khi card lọt vào khung nhìn. Canvas bị tạo mới mỗi lần đổi tab (DOM cũ mất),
@@ -481,13 +602,36 @@ export default function App() {
           <span className="text-sm text-gray-500 font-mono shrink-0 whitespace-nowrap">{cur ? `${list.length}/${cur.items.length} file` : ""}</span>
         </div>
 
-        {tabs.length > 1 && (
+        {rootDir && (
           <div className="tabbar">
             {tabs.map((t, i) => (
-              <button key={t.path + i} className={`nb-btn tab-btn ${i === activeTab ? "is-on" : ""}`} onClick={() => setActiveTab(i)}>
+              <button
+                key={t.path + i}
+                data-tab-index={i}
+                className={`nb-btn tab-btn ${i === activeTab ? "is-on" : ""} ${dropHoverTab === i ? "drop-hover" : ""}`}
+                onClick={() => setActiveTab(i)}
+              >
                 {t.label} <span className="tab-count">{t.items.length}</span>
               </button>
             ))}
+            {addingTab ? (
+              <input
+                className="nb-input tab-new-input"
+                autoFocus
+                placeholder="Tên thư mục..."
+                value={newTabName}
+                onChange={(e) => setNewTabName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") createTab();
+                  else if (e.key === "Escape") { setAddingTab(false); setNewTabName(""); }
+                }}
+                onBlur={createTab}
+              />
+            ) : (
+              <button className="nb-btn tab-btn tab-add-btn" onClick={() => setAddingTab(true)} title="Thêm thư mục mới">
+                +
+              </button>
+            )}
           </div>
         )}
 
@@ -575,14 +719,23 @@ export default function App() {
           <button className="context-menu-item" onClick={() => toggleFavorite(contextMenu.it)}>
             {favorites[contextMenu.it.path] ? "💗 Bỏ yêu thích" : "🤍 Đánh dấu yêu thích"}
           </button>
-          <button className="context-menu-item" onClick={() => revealInExplorer(contextMenu.it)}>
-            📂 Mở vị trí file
-          </button>
           {contextMenu.it.kind === "audio" && (
             <button className="context-menu-item" onClick={() => openEditAudio(contextMenu.it)}>
               🎚️ Chỉnh sửa
             </button>
           )}
+          <button className="context-menu-item" onClick={() => revealInExplorer(contextMenu.it)}>
+            📂 Mở vị trí file
+          </button>
+          <button className="context-menu-item" onClick={() => deleteOriginal(contextMenu.it)}>
+            🗑️ Xóa file gốc
+          </button>
+        </div>
+      )}
+
+      {dragPreviewItem && (
+        <div ref={dragPreviewRef} className="drag-ghost">
+          {dragPreviewItem.kind === "video" ? "🎬" : "🎵"} {getDisplayName(dragPreviewItem)}
         </div>
       )}
 

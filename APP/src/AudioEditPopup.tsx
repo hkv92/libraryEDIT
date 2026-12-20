@@ -1,5 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import WaveSurfer from "wavesurfer.js";
+import RegionsPlugin from "wavesurfer.js/dist/plugins/regions.esm.js";
+import type { Region } from "wavesurfer.js/dist/plugins/regions.js";
 
 interface Props {
   path: string;
@@ -17,86 +20,117 @@ function fmt(sec: number) {
 }
 
 export default function AudioEditPopup({ path, name, url, duration, onClose, onSaved }: Props) {
-  const total = duration && duration > 0 ? duration : 0;
   const [start, setStart] = useState(0);
-  const [end, setEnd] = useState(total);
+  const [end, setEnd] = useState(duration && duration > 0 ? duration : 0);
+  const [total, setTotal] = useState(duration && duration > 0 ? duration : 0);
   const [volume, setVolume] = useState(1);
   const [hasBackup, setHasBackup] = useState(false);
-  const [busy, setBusy] = useState<"" | "save" | "restore">("");
+  const [busy, setBusy] = useState<"" | "save">("");
   const [error, setError] = useState("");
+  const [ready, setReady] = useState(false);
+  // "Khôi phục gốc" không ghi đè ổ đĩa ngay — chỉ đưa thanh sóng về trạng thái gốc (không cắt, 100%)
+  // và bật nút Lưu; việc thật sự ghi đè (restore_original) chỉ chạy khi bấm Lưu, đúng tinh thần
+  // "mọi thay đổi chỉ áp dụng khi bấm Lưu" đã áp dụng cho phần cắt/âm lượng.
+  const [pendingRestore, setPendingRestore] = useState(false);
 
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-
-  useEffect(() => {
-    setEnd(total);
-  }, [total]);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const wsRef = useRef<WaveSurfer | null>(null);
+  const regionRef = useRef<Region | null>(null);
 
   useEffect(() => {
     invoke<boolean>("has_backup", { path }).then(setHasBackup).catch(() => setHasBackup(false));
-    // chỉ kiểm tra 1 lần lúc mở popup
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [path]);
 
-  // vẽ waveform lớn để xem tổng quan trước khi chọn khoảng cắt
+  // Khởi tạo wavesurfer (backend WebAudio) + plugin Regions mỗi khi đổi file/url (kể cả sau khi Lưu
+  // hoặc Khôi phục khiến App.tsx nạp lại url mới có cache-bust). Backend WebAudio tự fetch +
+  // decodeAudioData vào bộ nhớ (không gán qua thẻ <audio src> của Tauri), nên chỉnh âm lượng qua
+  // GainNode nghe được ngay lập tức, không bị trình duyệt câm tiếng vì CORS như cách làm trước đây,
+  // và không bị giới hạn 100% như thẻ <audio> thường — tăng âm lượng nghe thử đúng luôn, không cần
+  // render bản nháp qua ffmpeg nữa.
   useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const ctx2 = new AudioContext();
-        const resp = await fetch(url);
-        const buf = await resp.arrayBuffer();
-        const audioBuf = await ctx2.decodeAudioData(buf);
-        if (cancelled) return;
-        const data = audioBuf.getChannelData(0);
-        const canvas = canvasRef.current;
-        if (!canvas) return;
-        const w = canvas.width, h = canvas.height;
-        const ctx = canvas.getContext("2d")!;
-        const buckets = w;
-        const step = Math.floor(data.length / buckets) || 1;
-        ctx.clearRect(0, 0, w, h);
-        ctx.fillStyle = "#3b82f6";
-        for (let i = 0; i < buckets; i++) {
-          let min = 1, max = -1;
-          const s0 = i * step;
-          for (let j = 0; j < step; j++) {
-            const v = data[s0 + j] || 0;
-            if (v < min) min = v;
-            if (v > max) max = v;
-          }
-          const y1 = (1 - (max + 1) / 2) * h;
-          const y2 = (1 - (min + 1) / 2) * h;
-          ctx.fillRect(i, y1, 1, Math.max(1, y2 - y1));
-        }
-      } catch {
-        // codec không decode được -> bỏ qua, vẫn cho cắt/chỉnh bằng số giây
-      }
-    })();
-    return () => { cancelled = true; };
+    const container = containerRef.current;
+    if (!container) return;
+    setReady(false);
+    setError("");
+    setPendingRestore(false);
+
+    const regions = RegionsPlugin.create();
+    const ws = WaveSurfer.create({
+      container,
+      height: 80,
+      waveColor: "#3b82f6",
+      progressColor: "#2563eb",
+      cursorColor: "#ef4444",
+      cursorWidth: 2,
+      url,
+      backend: "WebAudio",
+      plugins: [regions],
+    });
+    wsRef.current = ws;
+
+    ws.on("ready", (dur) => {
+      setTotal(dur);
+      setStart(0);
+      setEnd(dur);
+      setVolume(1);
+      ws.setVolume(1);
+      regions.clearRegions();
+      regionRef.current = regions.addRegion({
+        start: 0,
+        end: dur,
+        drag: false,
+        resize: true,
+        minLength: 0.1,
+        color: "rgba(59, 130, 246, 0.15)",
+      });
+      setReady(true);
+    });
+
+    // cập nhật số liệu hiển thị ngay trong lúc kéo (không có gì nặng phía sau để phải debounce —
+    // khác với bản cũ phải chờ ffmpeg render, ở đây chỉ đổi state hiển thị)
+    regions.on("region-update", (region) => {
+      setStart(region.start);
+      setEnd(region.end);
+    });
+
+    ws.on("error", (e) => setError(String(e)));
+
+    return () => {
+      ws.destroy();
+      wsRef.current = null;
+      regionRef.current = null;
+    };
   }, [url]);
 
-  const playPreview = () => {
-    const a = audioRef.current;
-    if (!a) return;
-    a.currentTime = start;
-    a.play().catch(() => setError("Không nghe thử được"));
-    const stopAtEnd = () => {
-      if (a.currentTime >= end) {
-        a.pause();
-        a.removeEventListener("timeupdate", stopAtEnd);
-      }
-    };
-    a.addEventListener("timeupdate", stopAtEnd);
+  const changeVolume = (v: number) => {
+    const clamped = Math.min(3, Math.max(0, v));
+    setVolume(clamped);
+    wsRef.current?.setVolume(clamped);
   };
 
+  // Nghe thử đúng đoạn [start, end] của vùng đang chọn, tự dừng ở cuối — do chính wavesurfer quản lý
+  const playPreview = () => {
+    regionRef.current?.play(true);
+  };
+
+  // Lưu không đóng popup: file đã có backup rồi, nên có thể tiếp tục chỉnh ngay trên bản mới.
+  // Nếu trước đó đã bấm "Khôi phục gốc" (pendingRestore), áp dụng khôi phục TRƯỚC, rồi mới áp thêm
+  // cắt/âm lượng nếu có (vd khôi phục xong lại chỉnh tiếp trước khi bấm Lưu).
+  // url mới (cache-busted) sẽ đến qua prop sau khi App.tsx refresh, effect [url] tự nạp lại + reset vùng chọn.
   const save = async () => {
     setError("");
     setBusy("save");
     try {
-      await invoke("edit_audio", { path, startSec: start, endSec: end, volume });
+      if (pendingRestore) {
+        await invoke("restore_original", { path });
+      }
+      const cropOrVolumeChanged = start > 0.05 || (total > 0 && end < total - 0.05) || Math.abs(volume - 1) > 0.01;
+      if (cropOrVolumeChanged) {
+        await invoke("edit_audio", { path, startSec: start, endSec: end, volume });
+      }
       onSaved();
-      onClose();
+      setHasBackup(true);
+      setPendingRestore(false);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -104,19 +138,21 @@ export default function AudioEditPopup({ path, name, url, duration, onClose, onS
     }
   };
 
-  const restore = async () => {
+  // Chỉ "đánh dấu" muốn khôi phục + đưa thanh sóng về trạng thái gốc (không cắt, 100%) ngay trong
+  // popup — KHÔNG ghi đè ổ đĩa. Việc khôi phục thật sự chỉ chạy khi bấm Lưu.
+  const restore = () => {
+    if (busy !== "" || !hasBackup) return;
     setError("");
-    setBusy("restore");
-    try {
-      await invoke("restore_original", { path });
-      onSaved();
-      onClose();
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy("");
-    }
+    setPendingRestore(true);
+    setStart(0);
+    setEnd(total);
+    changeVolume(1);
+    regionRef.current?.setOptions({ start: 0, end: total });
   };
+
+  // chỉ cho Lưu khi thực sự có thay đổi so với file gốc (đã cắt bớt đầu/cuối, đổi âm lượng, hoặc
+  // vừa bấm "Khôi phục gốc" đang chờ áp dụng)
+  const hasEdit = pendingRestore || start > 0.05 || (total > 0 && end < total - 0.05) || Math.abs(volume - 1) > 0.01;
 
   return (
     <div className="modal-overlay" onClick={onClose}>
@@ -126,52 +162,51 @@ export default function AudioEditPopup({ path, name, url, duration, onClose, onS
           <button className="nb-btn" onClick={onClose}>Đóng</button>
         </div>
 
-        <canvas ref={canvasRef} width={440} height={80} className="edit-wave-canvas" />
-        <audio ref={audioRef} src={url} />
+        <div ref={containerRef} className="edit-wave-canvas" />
+
+        <div className="flex justify-between text-sm font-bold text-gray-600 mb-2 mt-2">
+          <span>Bắt đầu: {fmt(start)}</span>
+          <span>Đã chọn: {fmt(Math.max(0, end - start))}</span>
+          <span>Kết thúc: {fmt(end)}</span>
+        </div>
 
         <div className="edit-row">
-          <label className="text-sm font-bold text-gray-600">Bắt đầu: {fmt(start)}</label>
-          <input
-            type="range" min={0} max={total} step={0.1} value={start}
-            onChange={(e) => setStart(Math.min(Number(e.target.value), end - 0.1))}
-            className="edit-range"
-          />
+          <label className="text-sm font-bold text-gray-600 mb-1 block">Âm lượng</label>
+          <div className="flex items-center gap-2">
+            <input
+              type="range" min={0} max={300} step={25} value={Math.round(volume * 100)}
+              onChange={(e) => changeVolume(Number(e.target.value) / 100)}
+              className="edit-range flex-1"
+            />
+            <div className="flex items-center gap-1">
+              <input
+                type="number" min={0} max={300} step={5}
+                value={Math.round(volume * 100)}
+                onChange={(e) => changeVolume(Number(e.target.value) / 100)}
+                className="nb-input edit-volume-input"
+              />
+              <span className="text-sm font-bold text-gray-600">%</span>
+            </div>
+          </div>
         </div>
-        <div className="edit-row">
-          <label className="text-sm font-bold text-gray-600">Kết thúc: {fmt(end)}</label>
-          <input
-            type="range" min={0} max={total} step={0.1} value={end}
-            onChange={(e) => setEnd(Math.max(Number(e.target.value), start + 0.1))}
-            className="edit-range"
-          />
-        </div>
-        <div className="edit-row">
-          <label className="text-sm font-bold text-gray-600">Âm lượng: {Math.round(volume * 100)}%</label>
-          <input
-            type="range" min={0} max={3} step={0.05} value={volume}
-            onChange={(e) => setVolume(Number(e.target.value))}
-            className="edit-range"
-          />
-        </div>
-
-        <button className="nb-btn bg-white mt-2" onClick={playPreview}>▶ Nghe thử đoạn đã chọn</button>
 
         {error && <div className="neu-in p-2 text-sm text-red-600 font-bold mt-3">{error}</div>}
 
         <p className="text-xs text-gray-500 mt-3 leading-relaxed">
-          Bấm Lưu sẽ ghi đè file gốc. File gốc đã được (hoặc sẽ được) sao lưu tự động trong dữ liệu app,
-          nên có thể khôi phục lại bất cứ lúc nào bằng nút Khôi phục.
+          Kéo 2 đầu vùng xanh trên sóng để cắt đoạn. Bấm Lưu sẽ ghi đè file gốc — file đã (hoặc sẽ)
+          được sao lưu tự động trong dữ liệu app, nên có thể khôi phục lại bất cứ lúc nào.
         </p>
 
         <div className="flex gap-2 mt-3">
-          <button className="nb-btn bg-sky flex-1" onClick={save} disabled={busy !== ""}>
-            {busy === "save" ? "Đang lưu..." : "💾 Lưu (ghi đè)"}
-          </button>
           {hasBackup && (
             <button className="nb-btn bg-white" onClick={restore} disabled={busy !== ""}>
-              {busy === "restore" ? "Đang khôi phục..." : "↺ Khôi phục gốc"}
+              ↺ Khôi phục gốc
             </button>
           )}
+          <button className="nb-btn edit-icon-btn flex-1" onClick={playPreview} disabled={!ready} title="Nghe thử đoạn đã chọn">▶ Chạy</button>
+          <button className="nb-btn bg-sky edit-icon-btn flex-1" onClick={save} disabled={busy !== "" || !hasEdit} title="Lưu (ghi đè)">
+            {busy === "save" ? "⏳ Lưu" : "💾 Lưu"}
+          </button>
         </div>
       </div>
     </div>

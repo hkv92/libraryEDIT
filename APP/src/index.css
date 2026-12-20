@@ -92,6 +92,31 @@ body {
 .tab-btn.is-on:hover { transform: none; }
 .tab-count { opacity: 0.6; font-weight: 600; margin-left: 4px; }
 .tab-btn.is-on .tab-count { opacity: 0.85; }
+/* Đang rê 1 thẻ file ngang qua tab này: báo có thể thả vào để chuyển file sang thư mục của tab */
+.tab-btn.drop-hover {
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.55), 3px 3px 7px var(--neu-dark), -3px -3px 7px var(--neu-light);
+}
+.tab-add-btn { padding: 0.5rem 0.85rem; font-weight: 800; }
+.tab-new-input { width: 150px; flex: 0 0 auto; padding: 0.5rem 0.8rem; }
+/* Thumbnail nhỏ bám theo chuột khi đang kéo thẻ file bên trong app (trước khi rời cửa sổ ra ngoài) */
+.drag-ghost {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 70;
+  pointer-events: none;
+  background: var(--neu-bg);
+  border: 1px solid var(--rim);
+  border-radius: 10px;
+  box-shadow: 4px 4px 9px var(--neu-dark), -4px -4px 9px var(--neu-light);
+  padding: 0.25rem 0.5rem;
+  font-size: 0.7rem;
+  font-weight: 700;
+  max-width: 150px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 
 .section-title { font-size: 0.85rem; font-weight: 800; color: #4a5568; margin: 0 0 8px 2px; }
 
@@ -113,17 +138,21 @@ body {
 }
 .modal-box { width: 460px; max-width: 92vw; padding: 20px; }
 .edit-audio-box { width: 480px; }
+/* Container cho wavesurfer.js (RegionsPlugin tự vẽ vùng cắt + tay cầm kéo bên trong) */
 .edit-wave-canvas {
   width: 100%;
   height: 80px;
-  border-radius: 10px;
+  border-radius: 0;
   background: #d7dce3;
   box-shadow: inset 2px 2px 4px var(--neu-dark), inset -2px -2px 4px var(--neu-light);
-  margin-bottom: 10px;
-  display: block;
+  overflow: hidden;
 }
 .edit-row { margin-bottom: 10px; }
 .edit-range { width: 100%; margin-top: 4px; accent-color: #3b82f6; }
+/* Ô nhập số % âm lượng, đặt cạnh nhãn thay vì chiếm cả hàng như ô nb-input thường */
+.edit-volume-input { width: 60px; flex: 0 0 auto; padding: 0.3rem 0.5rem; text-align: center; }
+/* Nút chỉ icon (Nghe thử / Lưu), vuông gọn thay vì chữ nhật dài có chữ */
+.edit-icon-btn { justify-content: center; font-size: 1.1rem; padding: 0.5rem 0.9rem; }
 
 .neu-panel {
   background: var(--neu-bg);
@@ -176,6 +205,8 @@ body {
 }
 .nb-btn:hover { transform: translateY(-1px); box-shadow: 5px 5px 11px var(--neu-dark), -5px -5px 11px var(--neu-light); }
 .nb-btn:active { transform: none; box-shadow: inset 3px 3px 6px var(--neu-dark), inset -3px -3px 6px var(--neu-light); }
+.nb-btn:disabled { opacity: 0.45; cursor: not-allowed; transform: none; box-shadow: 4px 4px 9px var(--neu-dark), -4px -4px 9px var(--neu-light); }
+.nb-btn:disabled:hover { transform: none; box-shadow: 4px 4px 9px var(--neu-dark), -4px -4px 9px var(--neu-light); }
 .nb-input {
   width: 100%;
   background: var(--neu-bg);

@@ -95,8 +95,9 @@ fn sort_files(files: &mut [MediaFile]) {
 }
 
 /// Quét thư mục gốc:
-/// - Có thư mục con: mỗi thư mục con trực tiếp thành 1 tab (quét đệ quy mọi file bên trong, kể cả nằm sâu hơn);
-///   nếu gốc cũng có file lẻ nằm thẳng trong nó thì gom vào tab "Tất cả" ở đầu danh sách.
+/// - Có thư mục con: mỗi thư mục con trực tiếp thành 1 tab (quét đệ quy mọi file bên trong, kể cả nằm sâu hơn).
+///   Tab đầu tiên luôn là "Tất cả" — gộp MỌI file audio trong toàn bộ cây thư mục (gốc + mọi thư mục con).
+///   Nếu gốc có file lẻ nằm thẳng trong nó thì tab thứ 2 là "Chính" chứa riêng các file đó.
 /// - Không có thư mục con nào: trả về đúng 1 tab chứa các file nằm thẳng trong thư mục gốc.
 #[tauri::command]
 fn scan_root(dir: String) -> Result<Vec<FolderTab>, String> {
@@ -118,17 +119,27 @@ fn scan_root(dir: String) -> Result<Vec<FolderTab>, String> {
         return Ok(vec![FolderTab { label: dir_name(root), path: dir.clone(), files }]);
     }
 
-    let mut tabs = Vec::new();
     let root_files = direct_media(root);
-    if !root_files.is_empty() {
-        tabs.push(FolderTab { label: "Tất cả".to_string(), path: dir.clone(), files: root_files });
-    }
-    for sub in subdirs {
+    let mut sub_tabs = Vec::new();
+    for sub in &subdirs {
         let mut files = Vec::new();
-        collect_media(&sub, &mut files, 0);
+        collect_media(sub, &mut files, 0);
         sort_files(&mut files);
-        tabs.push(FolderTab { label: dir_name(&sub), path: sub.to_string_lossy().to_string(), files });
+        sub_tabs.push(FolderTab { label: dir_name(sub), path: sub.to_string_lossy().to_string(), files });
     }
+
+    // Tab "Tất cả": gộp mọi file audio từ root_files + mọi tab thư mục con, không đệ quy lại từ đĩa.
+    let mut all_audio: Vec<MediaFile> = root_files.iter().filter(|f| f.kind == "audio").cloned().collect();
+    for t in &sub_tabs {
+        all_audio.extend(t.files.iter().filter(|f| f.kind == "audio").cloned());
+    }
+    sort_files(&mut all_audio);
+
+    let mut tabs = vec![FolderTab { label: "Tất cả".to_string(), path: dir.clone(), files: all_audio }];
+    if !root_files.is_empty() {
+        tabs.push(FolderTab { label: "Chính".to_string(), path: dir.clone(), files: root_files });
+    }
+    tabs.extend(sub_tabs);
     Ok(tabs)
 }
 
@@ -139,7 +150,8 @@ fn media_drag(path: String) -> Result<serde_json::Value, String> {
     if !Path::new(&path).exists() {
         return Err("File không còn tồn tại trên ổ đĩa".into());
     }
-    let icon = base64::engine::general_purpose::STANDARD.encode(include_bytes!("../icons/64x64.png"));
+    // Icon nhỏ (32x32) để icon kéo không che khuất quá nhiều khi rê ra ngoài app.
+    let icon = base64::engine::general_purpose::STANDARD.encode(include_bytes!("../icons/32x32.png"));
     Ok(serde_json::json!({ "path": path, "icon": format!("data:image/png;base64,{icon}") }))
 }
 
@@ -153,6 +165,78 @@ fn reveal_in_explorer(path: String) -> Result<(), String> {
         .arg(format!("/select,{path}"))
         .spawn()
         .map_err(|e| format!("Không mở được Explorer: {e}"))?;
+    Ok(())
+}
+
+/// Tạo thư mục con mới ngay trong thư mục gốc đang quét (tương ứng 1 tab mới sau khi quét lại).
+#[tauri::command]
+fn create_subfolder(root: String, name: String) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Tên thư mục không được để trống".into());
+    }
+    const INVALID: [char; 8] = ['/', '\\', ':', '*', '?', '"', '<', '>'];
+    if name.contains(INVALID) || name == "." || name == ".." {
+        return Err("Tên thư mục chứa ký tự không hợp lệ".into());
+    }
+    let path = Path::new(&root).join(name);
+    if path.exists() {
+        return Err("Thư mục này đã tồn tại".into());
+    }
+    std::fs::create_dir(&path).map_err(|e| format!("Không tạo được thư mục: {e}"))?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+/// Di chuyển file sang thư mục khác trên ổ đĩa (kéo thẻ file thả vào tab). Nếu trùng tên ở đích,
+/// tự thêm hậu tố (1), (2)... thay vì ghi đè. `rename` có thể lỗi khi khác ổ đĩa, lúc đó chép rồi xoá gốc.
+#[tauri::command]
+fn move_to_folder(path: String, target_dir: String) -> Result<String, String> {
+    let src = Path::new(&path);
+    if !src.exists() {
+        return Err("File không còn tồn tại trên ổ đĩa".into());
+    }
+    let target = Path::new(&target_dir);
+    if !target.is_dir() {
+        return Err("Thư mục đích không hợp lệ".into());
+    }
+    let file_name = src.file_name().ok_or("Tên file không hợp lệ")?;
+    let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+    let ext = src.extension().and_then(|e| e.to_str());
+
+    let mut dest = target.join(file_name);
+    let mut n = 1;
+    while dest.exists() && dest != src {
+        let candidate_name = match ext {
+            Some(e) => format!("{stem} ({n}).{e}"),
+            None => format!("{stem} ({n})"),
+        };
+        dest = target.join(candidate_name);
+        n += 1;
+    }
+    if dest == src {
+        return Ok(path);
+    }
+
+    if std::fs::rename(src, &dest).is_err() {
+        std::fs::copy(src, &dest).map_err(|e| format!("Không di chuyển được file: {e}"))?;
+        std::fs::remove_file(src).map_err(|e| format!("Không xoá được file gốc sau khi chép: {e}"))?;
+    }
+    Ok(dest.to_string_lossy().to_string())
+}
+
+/// Xoá file gốc bằng cách đưa vào Thùng rác của Windows (khôi phục được), không xoá vĩnh viễn.
+/// Thường thất bại khi có chương trình khác (trình phát nhạc/video, app này đang xem trước...)
+/// đang mở sẵn file, nên thông báo lỗi phải nói rõ khả năng đó thay vì chỉ in lỗi hệ thống.
+#[tauri::command]
+fn delete_to_recycle_bin(path: String) -> Result<(), String> {
+    if !Path::new(&path).exists() {
+        return Err("File không còn tồn tại trên ổ đĩa".into());
+    }
+    trash::delete(&path).map_err(|e| {
+        format!(
+            "Không xoá được file, có thể file đang bị một chương trình khác (trình phát nhạc/video, app khác) mở sẵn. Hãy đóng chương trình đó rồi thử lại. (Chi tiết: {e})"
+        )
+    })?;
     Ok(())
 }
 
@@ -330,13 +414,69 @@ fn edit_audio(app: AppHandle, path: String, start_sec: f64, end_sec: f64, volume
     Ok(())
 }
 
+/// Thư mục chứa bản nháp preview tạm — tách riêng khỏi thư mục backup để không lẫn với bản sao lưu gốc.
+fn previews_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Không lấy được thư mục dữ liệu app: {e}"))?
+        .join("previews");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Không tạo được thư mục nháp: {e}"))?;
+    Ok(dir)
+}
+
+/// Tên file nháp duy nhất cho mỗi đường dẫn gốc (ghi đè mỗi lần render lại, không tích tụ file thừa).
+fn preview_filename_for(path: &str, ext: &str) -> String {
+    let mut hasher = DefaultHasher::new();
+    path.hash(&mut hasher);
+    format!("{:x}.{ext}", hasher.finish())
+}
+
+/// Render 1 bản nháp (đã cắt + chỉnh âm lượng) ra file tạm để nghe thử đúng kết quả thật sẽ lưu, kể
+/// cả khi tăng âm lượng vượt quá 100% — thứ mà thẻ <audio> của trình duyệt không làm được. Không
+/// đụng vào file gốc hay bản sao lưu, chỉ tạo/ghi đè 1 file nháp riêng.
+#[tauri::command]
+fn render_preview(app: AppHandle, path: String, start_sec: f64, end_sec: f64, volume: f64) -> Result<String, String> {
+    let src = Path::new(&path);
+    if !src.exists() {
+        return Err("File không còn tồn tại trên ổ đĩa".into());
+    }
+    if end_sec <= start_sec {
+        return Err("Khoảng cắt không hợp lệ".into());
+    }
+    let ffmpeg = ensure_ffmpeg()?;
+    let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("mp3");
+    let out_path = previews_dir(&app)?.join(preview_filename_for(&path, ext));
+    let duration = (end_sec - start_sec).max(0.01);
+
+    let status = std::process::Command::new(&ffmpeg)
+        .arg("-y")
+        .arg("-i")
+        .arg(&path)
+        .arg("-ss")
+        .arg(start_sec.to_string())
+        .arg("-t")
+        .arg(duration.to_string())
+        .arg("-filter:a")
+        .arg(format!("volume={volume}"))
+        .arg(&out_path)
+        .status()
+        .map_err(|e| format!("Không chạy được ffmpeg: {e}"))?;
+
+    if !status.success() {
+        return Err("Không tạo được bản nháp để nghe thử".into());
+    }
+    Ok(out_path.to_string_lossy().to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_drag::init())
         .invoke_handler(tauri::generate_handler![
-            scan_root, media_drag, reveal_in_explorer, has_backup, restore_original, edit_audio, ensure_ffmpeg
+            scan_root, media_drag, reveal_in_explorer, delete_to_recycle_bin, create_subfolder, move_to_folder,
+            has_backup, restore_original, edit_audio, ensure_ffmpeg, render_preview
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
