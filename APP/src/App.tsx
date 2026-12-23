@@ -1,16 +1,15 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { startDrag } from "@crabnebula/tauri-plugin-drag";
 import TitleBar from "./TitleBar";
 import SettingsPanel from "./SettingsPanel";
 import AudioEditPopup from "./AudioEditPopup";
 
-interface MediaFileRaw { name: string; path: string; size: number; kind: "audio" | "video" }
+interface MediaFileRaw { name: string; path: string; size: number; created: number; kind: "audio" | "video" }
 interface FolderTabRaw { label: string; path: string; files: MediaFileRaw[] }
 interface Item extends MediaFileRaw {
   url: string;
   duration: number | null;
-  waveDone: boolean;
 }
 interface Tab { label: string; path: string; items: Item[] }
 
@@ -58,17 +57,20 @@ function MediaCard({
   onContextMenu: (e: React.MouseEvent, it: Item) => void;
   onRenameSubmit: (it: Item, value: string) => void;
   onRenameCancel: () => void;
-  observeWave: (el: HTMLDivElement | null, it: Item) => void;
+  observeWave: (el: HTMLCanvasElement | null, path: string, url: string) => void;
   registerVideoRef: (path: string, el: HTMLVideoElement | null) => void;
   onEndedVideo: (path: string) => void;
   dragged: React.MutableRefObject<boolean>;
 }) {
   const isVideo = it.kind === "video";
   const playing = playingPath === it.path;
+  // hàm ổn định theo path/url để React không gỡ rồi gắn lại bộ theo dõi sóng mỗi lần giao diện vẽ lại
+  const waveRef = useCallback((el: HTMLCanvasElement | null) => {
+    observeWave(el, it.path, it.url);
+  }, [observeWave, it.path, it.url]);
   return (
     <div
       className={`neu-card ${playing ? "playing" : ""} ${isVideo ? "video-card" : ""} ${isFavorite ? "is-fav" : ""}`}
-      ref={isVideo ? undefined : (el) => observeWave(el, it)}
       onMouseDown={(e) => onDragStart(e, it)}
       onClick={() => { if (!dragged.current) onToggle(it); }}
       onContextMenu={(e) => onContextMenu(e, it)}
@@ -108,7 +110,7 @@ function MediaCard({
         </div>
       ) : (
         <div className="wavebox">
-          <canvas id={`wave-${it.path}`} />
+          <canvas key={it.url} ref={waveRef} id={`wave-${it.path}`} />
         </div>
       )}
       <div className="meta">
@@ -124,7 +126,7 @@ export default function App() {
   const [tabs, setTabs] = useState<Tab[]>([]);
   const [activeTab, setActiveTab] = useState(0);
   const [search, setSearch] = useState("");
-  const [sortBy, setSortBy] = useState<"name" | "duration">("name");
+  const [sortBy, setSortBy] = useState<"name" | "created">("name");
   const [error, setError] = useState("");
   const [playingPath, setPlayingPath] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -147,6 +149,14 @@ export default function App() {
   const audioCtxRef = useRef<AudioContext | null>(null);
   // lưu lại dữ liệu sóng đã giải mã theo path, để chuyển tab qua lại không cần giải mã lại từ đầu
   const waveCache = useRef<Record<string, { min: number; max: number }[]>>({});
+  // hàng đợi vẽ sóng: chỉ xử lý vài file một lúc để không đơ giao diện lúc mở app / thêm file mới
+  const waveQueue = useRef<{ path: string; url: string; canvas: HTMLCanvasElement }[]>([]);
+  const waveRunning = useRef(0);
+  const waveObserved = useRef<WeakSet<HTMLCanvasElement>>(new WeakSet());
+  // hàng đợi dò thời lượng: giới hạn số file đọc cùng lúc
+  const durPending = useRef(new Set<string>());
+  const durQueue = useRef<Item[]>([]);
+  const durRunning = useRef(0);
   const dragged = useRef(false);
   const dragPreviewRef = useRef<HTMLDivElement | null>(null);
 
@@ -183,11 +193,11 @@ export default function App() {
           ...f,
           url: convertFileSrc(f.path),
           duration: durCache.current[f.path] ?? null,
-          waveDone: false,
         })),
       }));
       setTabs(nextTabs);
-      setActiveTab(0);
+      const mainIdx = nextTabs.findIndex((t) => t.label === "Chính");
+      setActiveTab(mainIdx >= 0 ? mainIdx : 0);
     } catch (e) {
       setError(String(e));
     }
@@ -272,7 +282,8 @@ export default function App() {
       const favA = sortFavorites[a.path] ? 1 : 0;
       const favB = sortFavorites[b.path] ? 1 : 0;
       if (favA !== favB) return favB - favA;
-      return sortBy === "duration" ? (a.duration ?? 0) - (b.duration ?? 0) : getDisplayName(a).localeCompare(getDisplayName(b));
+      if (sortBy === "created") return (b.created ?? 0) - (a.created ?? 0);
+      return getDisplayName(a).localeCompare(getDisplayName(b));
     });
     return filtered;
   }, [cur, search, sortBy, displayNames, sortFavorites]);
@@ -280,58 +291,95 @@ export default function App() {
   const videos = useMemo(() => list.filter((it) => it.kind === "video"), [list]);
   const audios = useMemo(() => list.filter((it) => it.kind === "audio"), [list]);
 
-  // nạp thời lượng từng file (dùng chung audio/video qua thẻ Audio ẩn, chỉ chạy lại khi số tab đổi)
+  // nạp thời lượng từng file, tối đa 3 file cùng lúc để không đơ khi mở app / thêm file mới
   useEffect(() => {
-    tabs.forEach((t) => {
-      t.items.forEach((it) => {
-        if (it.duration != null) return;
-        const a = new Audio();
-        a.preload = "metadata";
-        a.src = it.url;
-        a.addEventListener("loadedmetadata", () => {
-          durCache.current[it.path] = a.duration;
-          setTabs((all) =>
-            all.map((tt) =>
-              tt.path === t.path
-                ? { ...tt, items: tt.items.map((x) => (x.path === it.path ? { ...x, duration: a.duration } : x)) }
-                : tt,
-            ),
-          );
-        });
-      });
-    });
+    const fresh = new Set(durQueue.current.map((x) => x.path));
+    tabs.forEach((t) => t.items.forEach((it) => {
+      if (it.duration != null || durPending.current.has(it.path) || fresh.has(it.path)) return;
+      durPending.current.add(it.path);
+      durQueue.current.push(it);
+    }));
+    pumpDur();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tabs.length, activeTab]);
+  }, [tabs]);
 
-  const markWaveDone = (path: string) => {
-    setTabs((all) => all.map((t) => ({ ...t, items: t.items.map((x) => (x.path === path ? { ...x, waveDone: true } : x)) })));
-  };
+  function pumpDur() {
+    while (durRunning.current < 3 && durQueue.current.length > 0) {
+      const it = durQueue.current.shift()!;
+      durRunning.current++;
+      const a = new Audio();
+      a.preload = "metadata";
+      const finish = () => {
+        durRunning.current--;
+        durPending.current.delete(it.path);
+        a.removeAttribute("src");
+        pumpDur();
+      };
+      a.addEventListener("loadedmetadata", () => {
+        if (isFinite(a.duration)) {
+          durCache.current[it.path] = a.duration;
+          setTabs((all) => all.map((t) => {
+            if (!t.items.some((x) => x.path === it.path)) return t;
+            return { ...t, items: t.items.map((x) => (x.path === it.path ? { ...x, duration: a.duration } : x)) };
+          }));
+        }
+        finish();
+      }, { once: true });
+      a.addEventListener("error", finish, { once: true });
+      a.src = it.url;
+    }
+  }
 
   const stopCurrent = () => {
     if (!playingPath) return;
     const prevVideo = videoRefs.current.get(playingPath);
     if (prevVideo) prevVideo.pause();
-    else audioRef.current?.pause();
+    else if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current.removeAttribute("src");
+      audioRef.current.load();
+    }
   };
 
+  // dùng chung 1 trình phát duy nhất cho mọi file audio; mỗi lần bấm lại tăng số thứ tự để bỏ qua
+  // kết quả của lần phát cũ (không báo lỗi oan khi bấm nhanh, không mở nhiều kết nối cùng lúc)
+  const playSeq = useRef(0);
   const togglePlay = (it: Item) => {
     if (playingPath === it.path) {
+      playSeq.current++;
       stopCurrent();
       setPlayingPath(null);
       return;
     }
+    playSeq.current++;
+    const seq = playSeq.current;
     stopCurrent();
     if (it.kind === "video") {
       const v = videoRefs.current.get(it.path);
       if (v) {
         v.currentTime = 0;
-        v.play().catch(() => setError(`Không phát được: ${it.name}`));
+        v.play().catch(() => {
+          if (seq === playSeq.current) setError(`Không phát được: ${it.name}`);
+        });
       }
     } else {
-      const a = new Audio(it.url);
-      a.play().catch(() => setError(`Không phát được: ${it.name}`));
+      if (!audioRef.current) {
+        audioRef.current = new Audio();
+        audioRef.current.addEventListener("ended", () => setPlayingPath(null));
+      }
+      const a = audioRef.current;
       a.onended = () => setPlayingPath((p) => (p === it.path ? null : p));
-      audioRef.current = a;
+      a.src = it.url;
+      a.currentTime = 0;
+      setError("");
+      a.play().then(() => {
+        // lỗi cũ (nếu có) đã được xoá khi phát thành công
+      }).catch((err: unknown) => {
+        // bị lần bấm sau cắt ngang hoặc bị dừng chủ động -> bỏ qua, không báo lỗi
+        const name = (err as { name?: string })?.name;
+        if (seq !== playSeq.current || name === "AbortError") return;
+        setError(`Không phát được: ${it.name}`);
+      });
     }
     setPlayingPath(it.path);
   };
@@ -430,9 +478,9 @@ export default function App() {
     const freshUrl = `${convertFileSrc(path)}?v=${Date.now()}`;
     setTabs((all) => all.map((t) => ({
       ...t,
-      items: t.items.map((x) => (x.path === path ? { ...x, url: freshUrl, duration: null, waveDone: false } : x)),
+      items: t.items.map((x) => (x.path === path ? { ...x, url: freshUrl, duration: null } : x)),
     })));
-    setEditAudioItem((prev) => (prev && prev.path === path ? { ...prev, url: freshUrl, duration: null, waveDone: false } : prev));
+    setEditAudioItem((prev) => (prev && prev.path === path ? { ...prev, url: freshUrl, duration: null } : prev));
     const a = new Audio();
     a.preload = "metadata";
     a.src = freshUrl;
@@ -519,22 +567,30 @@ export default function App() {
     window.addEventListener("mouseup", up);
   };
 
-  // waveform: vẽ khi card lọt vào khung nhìn. Canvas bị tạo mới mỗi lần đổi tab (DOM cũ mất),
-  // nên luôn phải quan sát lại — không dựa vào cờ waveDone để bỏ qua, chỉ dùng cache dữ liệu đã giải mã.
-  const observeWave = (el: HTMLDivElement | null, it: Item) => {
-    if (!el) return;
+  // waveform: chỉ gắn bộ theo dõi 1 lần cho mỗi canvas; khi lọt vào khung nhìn thì đưa vào hàng đợi
+  // (tối đa 2 file giải mã cùng lúc) để không đơ giao diện lúc mở app / thêm file mới.
+  const observeWave = useCallback((el: HTMLCanvasElement | null, path: string, url: string) => {
+    if (!el || waveObserved.current.has(el)) return;
+    waveObserved.current.add(el);
+    if (waveCache.current[path]) {
+      paintWave(el, waveCache.current[path]);
+      return;
+    }
     const io = new IntersectionObserver((entries) => {
       entries.forEach((entry) => {
         if (entry.isIntersecting) {
           io.disconnect();
-          drawWave(it);
+          enqueueWave(el, path, url);
         }
       });
     }, { rootMargin: "250px" });
     io.observe(el);
-  };
+  }, []);
 
-  const paintWave = (ctx: CanvasRenderingContext2D, peaks: { min: number; max: number }[]) => {
+  const paintWave = (canvas: HTMLCanvasElement, peaks: { min: number; max: number }[]) => {
+    canvas.width = 300; canvas.height = 46;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
     const buckets = peaks.length;
     ctx.clearRect(0, 0, 300, 46);
     ctx.fillStyle = "#3b82f6";
@@ -545,22 +601,30 @@ export default function App() {
     });
   };
 
-  const drawWave = async (it: Item) => {
-    const canvas = document.getElementById(`wave-${it.path}`) as HTMLCanvasElement | null;
-    if (!canvas) return;
-    canvas.width = 300; canvas.height = 46;
-    const ctx = canvas.getContext("2d")!;
+  const enqueueWave = (canvas: HTMLCanvasElement, path: string, url: string) => {
+    waveQueue.current.push({ path, url, canvas });
+    pumpWave();
+  };
 
-    const cached = waveCache.current[it.path];
-    if (cached) {
-      paintWave(ctx, cached);
-      return;
+  function pumpWave() {
+    while (waveRunning.current < 2 && waveQueue.current.length > 0) {
+      const job = waveQueue.current.shift()!;
+      if (!job.canvas.isConnected) continue;
+      waveRunning.current++;
+      decodeWave(job.path, job.url).then((peaks) => {
+        waveRunning.current--;
+        if (peaks && job.canvas.isConnected) paintWave(job.canvas, peaks);
+        pumpWave();
+      });
     }
+  }
 
-    markWaveDone(it.path);
+  const decodeWave = async (path: string, url: string): Promise<{ min: number; max: number }[] | null> => {
+    const cached = waveCache.current[path];
+    if (cached) return cached;
     try {
       if (!audioCtxRef.current) audioCtxRef.current = new AudioContext();
-      const resp = await fetch(it.url);
+      const resp = await fetch(url);
       const buf = await resp.arrayBuffer();
       const audioBuf = await audioCtxRef.current.decodeAudioData(buf);
       const data = audioBuf.getChannelData(0);
@@ -577,10 +641,11 @@ export default function App() {
         }
         peaks.push({ min, max });
       }
-      waveCache.current[it.path] = peaks;
-      paintWave(ctx, peaks);
+      waveCache.current[path] = peaks;
+      return peaks;
     } catch {
       // codec không decode được -> để trống, không chặn phát nhạc
+      return null;
     }
   };
 
@@ -595,11 +660,21 @@ export default function App() {
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
-          <select className="nb-input nb-select" value={sortBy} onChange={(e) => setSortBy(e.target.value as "name" | "duration")}>
+          <select className="nb-input nb-select" value={sortBy} onChange={(e) => setSortBy(e.target.value as "name" | "created")}>
             <option value="name">Sắp xếp: Tên</option>
-            <option value="duration">Sắp xếp: Thời lượng</option>
+            <option value="created">Sắp xếp: Ngày tạo</option>
           </select>
           <span className="text-sm text-gray-500 font-mono shrink-0 whitespace-nowrap">{cur ? `${list.length}/${cur.items.length} file` : ""}</span>
+          <button
+            className="neu-icon shrink-0"
+            title="Làm mới (quét lại file trong thư mục)"
+            onClick={() => rootDir && scanRoot(rootDir)}
+          >
+            <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+              <path d="M21 3v6h-6" />
+            </svg>
+          </button>
         </div>
 
         {rootDir && (

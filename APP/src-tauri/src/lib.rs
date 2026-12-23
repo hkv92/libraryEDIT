@@ -23,6 +23,8 @@ pub struct MediaFile {
     pub name: String,
     pub path: String,
     pub size: u64,
+    /// thời điểm tạo file (mili giây kể từ 1970), 0 nếu hệ thống không xác định được
+    pub created: u64,
     /// "audio" hoặc "video"
     pub kind: String,
 }
@@ -51,8 +53,14 @@ fn dir_name(p: &Path) -> String {
 
 fn to_media_file(p: &Path) -> Option<MediaFile> {
     let kind = media_kind(p.extension()?.to_str()?)?;
-    let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-    Some(MediaFile { name: dir_name(p), path: p.to_string_lossy().to_string(), size, kind: kind.to_string() })
+    let meta = std::fs::metadata(p).ok();
+    let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let created = meta
+        .and_then(|m| m.created().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    Some(MediaFile { name: dir_name(p), path: p.to_string_lossy().to_string(), size, created, kind: kind.to_string() })
 }
 
 /// Quét đệ quy (giới hạn độ sâu 8 cấp) mọi file audio/video trong `dir`, bỏ qua thư mục ẩn (tên bắt đầu bằng dấu chấm).
@@ -100,7 +108,14 @@ fn sort_files(files: &mut [MediaFile]) {
 ///   Nếu gốc có file lẻ nằm thẳng trong nó thì tab thứ 2 là "Chính" chứa riêng các file đó.
 /// - Không có thư mục con nào: trả về đúng 1 tab chứa các file nằm thẳng trong thư mục gốc.
 #[tauri::command]
-fn scan_root(dir: String) -> Result<Vec<FolderTab>, String> {
+async fn scan_root(dir: String) -> Result<Vec<FolderTab>, String> {
+    // đọc đĩa ở luồng phụ để lúc mở app / quét lại cửa sổ không bị treo, vẫn kéo được
+    tauri::async_runtime::spawn_blocking(move || scan_root_sync(dir))
+        .await
+        .map_err(|e| format!("Lỗi quét thư mục: {e}"))?
+}
+
+fn scan_root_sync(dir: String) -> Result<Vec<FolderTab>, String> {
     let root = Path::new(&dir);
     if !root.is_dir() {
         return Err("Đường dẫn không phải thư mục hợp lệ".into());
