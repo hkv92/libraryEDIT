@@ -386,6 +386,19 @@ export default function App() {
 
   const onEndedVideo = (path: string) => setPlayingPath((p) => (p === path ? null : p));
 
+  // cửa sổ app khác lên trên (mất focus, ví dụ thả file vào CapCut) -> dừng hẳn, bấm lại sẽ phát từ đầu
+  useEffect(() => {
+    if (!playingPath) return;
+    const onBlur = () => {
+      playSeq.current++;
+      stopCurrent();
+      setPlayingPath(null);
+    };
+    window.addEventListener("blur", onBlur);
+    return () => window.removeEventListener("blur", onBlur);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [playingPath]);
+
   const openContextMenu = (e: React.MouseEvent, it: Item) => {
     e.preventDefault();
     setContextMenu({ x: e.clientX, y: e.clientY, it });
